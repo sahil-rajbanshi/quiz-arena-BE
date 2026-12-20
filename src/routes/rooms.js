@@ -1,0 +1,35 @@
+import { Router } from 'express';
+import { authenticate } from '../middleware/auth.js';
+import { roomCreateLimiter, roomPreviewLimiter } from '../middleware/rateLimit.js';
+import { validate } from '../middleware/validate.js';
+import { createRoomSchema, roomCodeParams, roomPreviewQuery } from '../validation/roomSchemas.js';
+import {
+  allAnswers,
+  cancel,
+  create,
+  getInvite,
+  myAnswers,
+  preview,
+  renewInvite,
+  results,
+} from '../controllers/roomController.js';
+
+const router = Router();
+
+router.post('/', authenticate, roomCreateLimiter, validate({ body: createRoomSchema }), create);
+
+router.get(
+  '/:code',
+  roomPreviewLimiter,
+  validate({ params: roomCodeParams, query: roomPreviewQuery }),
+  preview,
+);
+
+router.get('/:code/invite', authenticate, validate({ params: roomCodeParams }), getInvite);
+router.post('/:code/invite', authenticate, validate({ params: roomCodeParams }), renewInvite);
+router.delete('/:code', authenticate, validate({ params: roomCodeParams }), cancel);
+router.get('/:code/results', authenticate, validate({ params: roomCodeParams }), results);
+router.get('/:code/answers/me', authenticate, validate({ params: roomCodeParams }), myAnswers);
+router.get('/:code/answers', authenticate, validate({ params: roomCodeParams }), allAnswers);
+
+export default router;

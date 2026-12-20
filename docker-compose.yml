@@ -1,0 +1,54 @@
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    command: ['mongod', '--replSet', 'rs0', '--bind_ip_all']
+    ports:
+      - '27017:27017'
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # First call initiates the single-node replica set; later calls pass once
+      # this node is the writable primary.
+      test:
+        [
+          'CMD-SHELL',
+          'mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({_id:''rs0'',members:[{_id:0,host:''mongo:27017''}]}) }; db.hello().isWritablePrimary" | grep -q true',
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      LOG_LEVEL: info
+      MONGO_URI: mongodb://mongo:27017/quiz_arena?replicaSet=rs0
+      # Required: set strong values in .env (never commit them).
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
+      ACCESS_TOKEN_TTL_MIN: ${ACCESS_TOKEN_TTL_MIN:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-10}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      INVITE_TTL_MIN_DEFAULT: ${INVITE_TTL_MIN_DEFAULT:-30}
+      INVITE_TTL_MIN_MAX: ${INVITE_TTL_MIN_MAX:-1440}
+      HOST_GRACE_SEC: ${HOST_GRACE_SEC:-30}
+      STALE_LOBBY_SEC: ${STALE_LOBBY_SEC:-600}
+      AUTH_RATE_MAX: ${AUTH_RATE_MAX:-10}
+      ROOM_CREATE_RATE_MAX: ${ROOM_CREATE_RATE_MAX:-20}
+      ROOM_PREVIEW_RATE_MAX: ${ROOM_PREVIEW_RATE_MAX:-120}
+      API_RATE_MAX: ${API_RATE_MAX:-600}
+    ports:
+      - '${PORT:-3000}:3000'
+
+volumes:
+  mongo-data:
