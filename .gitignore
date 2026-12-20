@@ -7,3 +7,5 @@ logs/
 *.log
 .DS_Store
 tests/.tmp/
+
+Plans/
