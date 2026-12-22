@@ -1,0 +1,11 @@
+node_modules/
+coverage/
+.env
+.env.*
+!.env.example
+logs/
+*.log
+.DS_Store
+tests/.tmp/
+
+Plans/
