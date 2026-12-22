@@ -31,6 +31,9 @@ export function serializePlayers(players = []) {
 export function serializeRoomPreview(room, inviteStatus) {
   const playerCount = room.players?.length ?? 0;
   const maxPlayers = room.settings?.maxPlayers ?? 0;
+  const timeExpired =
+    room.status === 'expired' ||
+    Boolean(room.persistent && room.roomExpiresAt && new Date(room.roomExpiresAt) <= new Date());
 
   return {
     code: room.code,
@@ -48,8 +51,11 @@ export function serializeRoomPreview(room, inviteStatus) {
       count: playerCount,
       max: maxPlayers,
     },
-    joinable: room.status === 'lobby' && playerCount < maxPlayers,
+    joinable: room.status === 'lobby' && playerCount < maxPlayers && !timeExpired,
     inviteStatus,
+    persistent: Boolean(room.persistent),
+    roomExpiresAt: room.roomExpiresAt ?? null,
+    timeExpired,
     createdAt: room.createdAt,
   };
 }
@@ -70,9 +76,17 @@ export function serializeRoomState(room, { userId, answeredCurrent = false, isHo
     status: room.status,
     quizTitle: room.quizTitle,
     hostId: idOf(room.host),
+    persistent: Boolean(room.persistent),
+    roomExpiresAt: room.roomExpiresAt ?? null,
+    roomExpiredAt: room.roomExpiredAt ?? null,
+    canExtend: Boolean(
+      isHost && room.status !== 'cancelled' && (room.persistent || room.status !== 'finished'),
+    ),
     settings: {
       maxPlayers: room.settings?.maxPlayers,
       interludeSec: room.settings?.interludeSec,
+      hostPlays: Boolean(room.settings?.hostPlays),
+      roomTimeLimitMin: room.settings?.roomTimeLimitMin ?? null,
     },
     players: serializePlayers(room.players),
     leaderboard: serializeLeaderboard(room.players),
@@ -81,6 +95,7 @@ export function serializeRoomState(room, { userId, answeredCurrent = false, isHo
       username: player?.username ?? null,
       score: player?.score ?? 0,
       isHost,
+      isPlaying: Boolean(player),
       answeredCurrent,
     },
     currentQuestion: question
@@ -114,9 +129,14 @@ export function serializeRoomUpdate(room) {
     status: room.status,
     quizTitle: room.quizTitle,
     hostId: idOf(room.host),
+    persistent: Boolean(room.persistent),
+    roomExpiresAt: room.roomExpiresAt ?? null,
+    roomExpiredAt: room.roomExpiredAt ?? null,
     settings: {
       maxPlayers: room.settings?.maxPlayers,
       interludeSec: room.settings?.interludeSec,
+      hostPlays: Boolean(room.settings?.hostPlays),
+      roomTimeLimitMin: room.settings?.roomTimeLimitMin ?? null,
     },
     players: serializePlayers(room.players),
     startedAt: room.startedAt,

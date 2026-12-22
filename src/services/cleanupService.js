@@ -1,7 +1,9 @@
 import { Room } from '../models/room.js';
 import { Answer } from '../models/answer.js';
+import { Message } from '../models/message.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
+import { expireRoom } from '../game/roomExpiry.js';
 import { closeRoom, getIO } from '../sockets/emitter.js';
 
 const SWEEP_INTERVAL_MS = 60 * 1000;
@@ -27,6 +29,7 @@ export async function cleanupStaleLobbies({
   const cutoff = new Date(now.getTime() - staleMs);
   const filter = {
     status: 'lobby',
+    persistent: { $ne: true },
     updatedAt: { $lt: cutoff },
     'players.connected': { $ne: true },
   };
@@ -53,6 +56,7 @@ export async function cleanupStaleLobbies({
 
     const deleted = await Answer.deleteMany({ room: candidate._id });
     answersDeleted += deleted.deletedCount ?? 0;
+    await Message.deleteMany({ room: candidate._id });
 
     logger.info({ roomCode: candidate.code }, 'stale lobby cancelled');
   }
@@ -74,9 +78,32 @@ export async function purgeCancelledAnswers() {
   return { answersDeleted: deleted.deletedCount ?? 0 };
 }
 
+/**
+ * Mark persistent rooms whose roomExpiresAt has passed as `expired` without
+ * deleting them so the host can still increase the time limit later.
+ */
+export async function expireTimedRooms({ now = new Date() } = {}) {
+  const candidates = await Room.find({
+    persistent: true,
+    status: { $in: ['lobby', 'active', 'finished'] },
+    roomExpiresAt: { $lte: now },
+  }).select('_id');
+
+  let expired = 0;
+  for (const candidate of candidates) {
+    if (await expireRoom(candidate._id, now)) expired += 1;
+  }
+
+  return { scanned: candidates.length, expired };
+}
+
 export async function sweepStaleRooms(options = {}) {
   const lobbies = await cleanupStaleLobbies(options);
   const purged = await purgeCancelledAnswers();
+  const timed = await expireTimedRooms({ now: options.now });
+  if (timed.expired > 0) {
+    logger.info(timed, 'persistent rooms expired');
+  }
   return {
     scanned: lobbies.scanned,
     cancelled: lobbies.cancelled,

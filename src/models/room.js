@@ -59,7 +59,7 @@ const roomSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ['lobby', 'active', 'finished', 'cancelled'],
+      enum: ['lobby', 'active', 'finished', 'cancelled', 'expired'],
       default: 'lobby',
     },
 
@@ -91,6 +91,36 @@ const roomSchema = new Schema(
         min: 5,
         max: 1440,
       },
+      hostPlays: {
+        type: Boolean,
+        default: false,
+      },
+      roomTimeLimitMin: {
+        type: Number,
+        default: null,
+        min: 1,
+        max: 525600,
+      },
+    },
+
+    // Persistent rooms stay usable until the host stops/deletes them or
+    // roomExpiresAt is reached. They are not closed by stale-lobby sweeps.
+    persistent: {
+      type: Boolean,
+      default: false,
+    },
+    roomExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    roomExpiredAt: {
+      type: Date,
+      default: null,
+    },
+    expiredFromStatus: {
+      type: String,
+      enum: ['lobby', 'active', 'finished', null],
+      default: null,
     },
 
     players: {
@@ -135,6 +165,7 @@ roomSchema.index({ 'players.user': 1, status: 1, finishedAt: -1 });
 roomSchema.index({ quiz: 1, status: 1 });
 roomSchema.index({ status: 1, updatedAt: 1 });
 roomSchema.index({ status: 1, statsAppliedAt: 1 });
+roomSchema.index({ persistent: 1, status: 1, roomExpiresAt: 1 });
 
 export const Room = mongoose.model('Room', roomSchema);
 export default Room;

@@ -2,15 +2,25 @@ import { Router } from 'express';
 import { authenticate } from '../middleware/auth.js';
 import { roomCreateLimiter, roomPreviewLimiter } from '../middleware/rateLimit.js';
 import { validate } from '../middleware/validate.js';
-import { createRoomSchema, roomCodeParams, roomPreviewQuery } from '../validation/roomSchemas.js';
+import {
+  chatMessagesQuery,
+  createRoomSchema,
+  extendRoomTimeSchema,
+  reopenRoomSchema,
+  roomCodeParams,
+  roomPreviewQuery,
+} from '../validation/roomSchemas.js';
 import {
   allAnswers,
   cancel,
   create,
+  extendTime,
   getInvite,
+  messages,
   myAnswers,
   preview,
   renewInvite,
+  reopen,
   results,
 } from '../controllers/roomController.js';
 
@@ -27,6 +37,24 @@ router.get(
 
 router.get('/:code/invite', authenticate, validate({ params: roomCodeParams }), getInvite);
 router.post('/:code/invite', authenticate, validate({ params: roomCodeParams }), renewInvite);
+router.post(
+  '/:code/extend',
+  authenticate,
+  validate({ params: roomCodeParams, body: extendRoomTimeSchema }),
+  extendTime,
+);
+router.post(
+  '/:code/reopen',
+  authenticate,
+  validate({ params: roomCodeParams, body: reopenRoomSchema }),
+  reopen,
+);
+router.get(
+  '/:code/messages',
+  authenticate,
+  validate({ params: roomCodeParams, query: chatMessagesQuery }),
+  messages,
+);
 router.delete('/:code', authenticate, validate({ params: roomCodeParams }), cancel);
 router.get('/:code/results', authenticate, validate({ params: roomCodeParams }), results);
 router.get('/:code/answers/me', authenticate, validate({ params: roomCodeParams }), myAnswers);

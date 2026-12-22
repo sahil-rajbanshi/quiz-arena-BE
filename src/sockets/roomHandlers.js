@@ -1,7 +1,16 @@
 import { config } from '../config/env.js';
+import { ApiError } from '../utils/ApiError.js';
 import { logger } from '../utils/logger.js';
-import { roomJoinSchema, emptyPayloadSchema } from '../validation/socketSchemas.js';
+import {
+  emptyPayloadSchema,
+  extendRoomTimeSchema,
+  hostPlaySchema,
+  reopenRoomSchema,
+  roomJoinSchema,
+} from '../validation/socketSchemas.js';
 import { serializeRoomUpdate } from '../serializers/room.js';
+import { releaseEngine } from '../game/registry.js';
+import { clearRoomExpiryTimers } from '../game/roomExpiry.js';
 import * as roomService from '../services/roomService.js';
 import { registerHandler } from './handler.js';
 import { closeRoom, emitToRoom, getIO } from './emitter.js';
@@ -23,6 +32,7 @@ function keyOf(roomId) {
 export function prepareSocketShutdown() {
   shuttingDown = true;
   clearHostGraceTimers();
+  clearRoomExpiryTimers();
 }
 
 export async function drainSocketCleanup(timeoutMs = 3000) {
@@ -110,7 +120,7 @@ async function leaveCurrentRoom(socket) {
 
   emitToRoom(roomCode, 'room:updated', serializeRoomUpdate(room));
 
-  if (room.host.toString() === String(user.id)) {
+  if (!room.persistent && room.host.toString() === String(user.id)) {
     const result = await roomService.transferHost(roomId, user.id);
     if (result?.cancelled) {
       closeRoom(roomCode, { code: roomCode, reason: 'host_left' });
@@ -134,7 +144,9 @@ export function registerRoomHandlers(socket) {
     schema: roomJoinSchema,
     throttle: { limit: 5, windowMs: 10000 },
     handler: async (socket, data) => {
-      const result = await roomService.joinRoom(data.code, socket.data.user, data.token);
+      const result = await roomService.joinRoom(data.code, socket.data.user, data.token, {
+        asPlayer: data.asPlayer,
+      });
       const roomId = result.room._id.toString();
 
       if (socket.data.roomId && socket.data.roomId !== roomId) {
@@ -167,6 +179,69 @@ export function registerRoomHandlers(socket) {
     handler: async (socket) => leaveCurrentRoom(socket),
   });
 
+  registerHandler(socket, 'host:play', {
+    schema: hostPlaySchema,
+    throttle: { limit: 5, windowMs: 10000 },
+    handler: async (socket, data) => {
+      const { roomId, roomCode, user } = socket.data;
+      if (!roomId || !roomCode) throw ApiError.forbidden('NOT_IN_ROOM', 'Join a room first');
+
+      const result = await roomService.setHostPlayMode(roomId, user.id, data.playing);
+      const state = await roomService.getRoomState(result.room.code, user.id);
+      socket.emit('room:state', state);
+      emitToRoom(result.room.code, 'room:updated', serializeRoomUpdate(result.room));
+
+      return { playing: result.playing, observer: result.observer };
+    },
+  });
+
+  registerHandler(socket, 'room:extend', {
+    schema: extendRoomTimeSchema,
+    throttle: { limit: 5, windowMs: 10000 },
+    handler: async (socket, data) => {
+      const { roomId, user } = socket.data;
+      if (!roomId) throw ApiError.forbidden('NOT_IN_ROOM', 'Join a room first');
+
+      const { room, event } = await roomService.extendRoomTime(roomId, user.id, data, {
+        byId: true,
+      });
+      emitToRoom(room.code, 'room:extended', event);
+      emitToRoom(room.code, 'room:updated', serializeRoomUpdate(room));
+
+      return event;
+    },
+  });
+
+  registerHandler(socket, 'room:reopen', {
+    schema: reopenRoomSchema,
+    throttle: { limit: 3, windowMs: 10000 },
+    handler: async (socket, data) => {
+      const { roomId, user } = socket.data;
+      if (!roomId) throw ApiError.forbidden('NOT_IN_ROOM', 'Join a room first');
+
+      const { room, event } = await roomService.reopenRoom(roomId, user.id, data, { byId: true });
+      emitToRoom(room.code, 'room:reopened', event);
+      emitToRoom(room.code, 'room:updated', serializeRoomUpdate(room));
+
+      return event;
+    },
+  });
+
+  registerHandler(socket, 'room:stop', {
+    schema: emptyPayloadSchema,
+    throttle: { limit: 3, windowMs: 10000 },
+    handler: async (socket) => {
+      const { roomCode, user } = socket.data;
+      if (!roomCode) throw ApiError.forbidden('NOT_IN_ROOM', 'Join a room first');
+
+      const room = await roomService.cancelRoom(roomCode, user.id);
+      releaseEngine(room._id);
+      closeRoom(room.code, { code: room.code, reason: 'cancelled' });
+
+      return { code: room.code, stopped: true };
+    },
+  });
+
   socket.on('disconnect', () => {
     if (shuttingDown) return;
     const { roomId, roomCode, user } = socket.data;
@@ -183,7 +258,7 @@ export function registerRoomHandlers(socket) {
 
         emitToRoom(roomCode, 'room:updated', serializeRoomUpdate(room));
 
-        if (room.host.toString() === String(user.id)) {
+        if (!room.persistent && room.host.toString() === String(user.id)) {
           scheduleHostGrace(roomId, roomCode, user.id);
         }
       } catch (error) {

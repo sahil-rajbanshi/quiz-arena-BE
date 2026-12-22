@@ -5,8 +5,10 @@ import '../../src/models/session.js';
 import '../../src/models/quiz.js';
 import '../../src/models/room.js';
 import '../../src/models/answer.js';
+import '../../src/models/message.js';
 
 import { clearEngines } from '../../src/game/registry.js';
+import { clearRoomExpiryTimers } from '../../src/game/roomExpiry.js';
 import { clearHostGraceTimers } from '../../src/sockets/roomHandlers.js';
 
 export async function connectTestDB() {
@@ -26,12 +28,14 @@ export async function clearTestDB() {
 
 export async function resetTestState() {
   clearEngines();
+  clearRoomExpiryTimers();
   clearHostGraceTimers();
   await clearTestDB();
 }
 
 export async function disconnectTestDB() {
   clearEngines();
+  clearRoomExpiryTimers();
   clearHostGraceTimers();
   await mongoose.disconnect();
 }

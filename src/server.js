@@ -7,6 +7,7 @@ import { initSockets } from './sockets/index.js';
 import { prepareSocketShutdown, drainSocketCleanup } from './sockets/roomHandlers.js';
 import { drainSocketHandlers } from './sockets/handler.js';
 import { recoverGames } from './services/gameService.js';
+import { recoverRoomExpiryTimers } from './game/roomExpiry.js';
 import { startCleanupScheduler, sweepStaleRooms } from './services/cleanupService.js';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './utils/metrics.js';
 import { logger } from './utils/logger.js';
@@ -82,6 +83,11 @@ async function main() {
 
   const recovery = await recoverGames();
   logger.info(recovery, 'active game recovery complete');
+
+  const expiryRecovery = await recoverRoomExpiryTimers();
+  if (expiryRecovery.scanned > 0) {
+    logger.info(expiryRecovery, 'persistent room expiry recovery complete');
+  }
 
   const swept = await sweepStaleRooms();
   if (swept.cancelled > 0) logger.info(swept, 'stale lobbies cleaned on boot');

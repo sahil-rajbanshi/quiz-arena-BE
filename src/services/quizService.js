@@ -134,7 +134,7 @@ export async function deleteQuiz(quizId, userId) {
   // snapshot yet. Block deletion while any room still needs the quiz.
   const blockingRoom = await Room.exists({
     quiz: quizId,
-    status: { $in: ['lobby', 'active'] },
+    status: { $in: ['lobby', 'active', 'expired'] },
   });
   if (blockingRoom) {
     throw ApiError.conflict(

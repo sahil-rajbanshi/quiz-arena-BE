@@ -1,7 +1,9 @@
 import { asyncHandler } from '../utils/asyncHandler.js';
 import * as roomService from '../services/roomService.js';
+import * as chatService from '../services/chatService.js';
+import { serializeRoomUpdate } from '../serializers/room.js';
 import { releaseEngine } from '../game/registry.js';
-import { closeRoom } from '../sockets/emitter.js';
+import { closeRoom, emitToRoom } from '../sockets/emitter.js';
 
 export const create = asyncHandler(async (req, res) => {
   res.status(201).json(await roomService.createRoom(req.user.id, req.body));
@@ -25,6 +27,24 @@ export const cancel = asyncHandler(async (req, res) => {
   releaseEngine(room._id);
   closeRoom(room.code, { code: room.code, reason: 'cancelled' });
   res.status(204).end();
+});
+
+export const extendTime = asyncHandler(async (req, res) => {
+  const { room, event } = await roomService.extendRoomTime(req.params.code, req.user.id, req.body);
+  emitToRoom(room.code, 'room:extended', event);
+  emitToRoom(room.code, 'room:updated', serializeRoomUpdate(room));
+  res.json({ room: serializeRoomUpdate(room), extended: event });
+});
+
+export const reopen = asyncHandler(async (req, res) => {
+  const { room, event } = await roomService.reopenRoom(req.params.code, req.user.id, req.body);
+  emitToRoom(room.code, 'room:reopened', event);
+  emitToRoom(room.code, 'room:updated', serializeRoomUpdate(room));
+  res.json({ room: serializeRoomUpdate(room) });
+});
+
+export const messages = asyncHandler(async (req, res) => {
+  res.json(await chatService.getMessages(req.params.code, req.user.id, req.query));
 });
 
 export const results = asyncHandler(async (req, res) => {

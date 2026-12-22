@@ -208,6 +208,13 @@ export class GameEngine {
     this.clearAdvanceTimer();
 
     const now = new Date();
+    const meta = await Room.findById(this.roomId).select('persistent roomExpiresAt');
+    const expiresAt = meta?.persistent
+      ? meta.roomExpiresAt
+        ? new Date(new Date(meta.roomExpiresAt).getTime() + ROOM_RETENTION_MS)
+        : null
+      : new Date(now.getTime() + ROOM_RETENTION_MS);
+
     const room = await Room.findOneAndUpdate(
       { _id: this.roomId, status: 'active' },
       {
@@ -215,7 +222,7 @@ export class GameEngine {
           status: 'finished',
           finishedAt: now,
           'currentQuestion.closed': true,
-          expiresAt: new Date(now.getTime() + ROOM_RETENTION_MS),
+          expiresAt,
         },
       },
       { new: true },

@@ -48,10 +48,13 @@ strict Zod schemas: unknown keys are rejected.
 
 ### `room:join`
 
-Payload: `{ code: string, token?: string }`
+Payload: `{ code: string, token?: string, asPlayer?: boolean }`
 
 Joins the lobby (or restores a player into a running game). The room code is
-case-insensitive; `token` is the `t` query parameter from the invite link.
+case-insensitive; `token` is the `t` query parameter from the invite link. When
+the host passes `asPlayer: true` in the lobby (or created the room with
+`hostPlays: true`), the host is added to `players` and plays alongside everyone
+else.
 
 Rules, in order:
 
@@ -89,6 +92,85 @@ room was cancelled by this leave). Broadcasts `room:updated`, plus
 `host:changed` or `room:closed` when relevant.
 
 Errors: `VALIDATION_ERROR`, `RATE_LIMITED` (5 per 10 seconds).
+
+### `host:play`
+
+Payload: `{ playing: boolean }` — host only, lobby only.
+
+Toggles whether the host participates as a player (`playing: true`, respects
+`maxPlayers`) or observes (`playing: false`). Emits `room:state` to the host and
+`room:updated` to the room.
+
+Success ack data: `{ playing: boolean, observer: boolean }`
+
+Errors: `NOT_IN_ROOM`, `NOT_HOST`, `ROOM_TIME_EXPIRED`, `ROOM_NOT_JOINABLE`,
+`ROOM_FULL`, `VALIDATION_ERROR`, `RATE_LIMITED` (5 per 10 seconds).
+
+### `room:extend`
+
+Payload: `{ addMinutes: number }` (integer `1..10080`) — host only.
+
+Extends or sets the room's time limit. Works both before and after the room
+reaches `expired` status (if already expired, adds minutes from `now` and
+restores the room; an interrupted active game resets cleanly to `lobby`).
+Broadcasts `room:extended` and `room:updated`.
+
+Success ack data: `{ code, roomExpiresAt, addedMinutes, status, previousStatus, restoredFromExpiry, serverNow }`
+
+Errors: `NOT_IN_ROOM`, `NOT_HOST`, `ROOM_NOT_EXTENDABLE`, `ROOM_CONFLICT`,
+`VALIDATION_ERROR`, `RATE_LIMITED` (5 per 10 seconds).
+
+### `room:reopen`
+
+Payload: `{ quizId?: string }` — host only, persistent finished rooms only.
+
+Resets a finished persistent room back to `lobby` for another round (optionally
+with a different quiz), resets player scores, clears previous round answers, and
+keeps connected players and chat history intact. Broadcasts `room:reopened` and
+`room:updated`.
+
+Success ack data: `{ code, status, quizId, quizTitle, serverNow }`
+
+Errors: `NOT_IN_ROOM`, `NOT_HOST`, `ROOM_TIME_EXPIRED`, `ROOM_NOT_REOPENABLE`,
+`QUIZ_NOT_FOUND`, `QUIZ_FORBIDDEN`, `ROOM_CONFLICT`, `VALIDATION_ERROR`,
+`RATE_LIMITED` (3 per 10 seconds).
+
+### `room:stop`
+
+Payload: `{}` — host only.
+
+Stops and permanently cancels the room (works in `lobby`, `active`, `finished`,
+and `expired` states for persistent rooms). Stops timers, removes answers and
+chat messages, and broadcasts `room:closed` with `reason: "cancelled"`.
+
+Success ack data: `{ code, stopped: true }`
+
+Errors: `NOT_IN_ROOM`, `NOT_HOST`, `ROOM_NOT_CANCELLABLE`, `VALIDATION_ERROR`,
+`RATE_LIMITED` (3 per 10 seconds).
+
+### `chat:send`
+
+Payload: `{ text: string }` (trimmed, 1..500 characters).
+
+Available to the host (observer or player) and players while the room is in
+`lobby`, `active`, or `finished` status. Persists the message and broadcasts
+`chat:message` to the room.
+
+Success ack data: `{ message: { id, code, senderId, username, isHost, text, createdAt } }`
+
+Errors: `NOT_IN_ROOM`, `NOT_A_PARTICIPANT`, `ROOM_NOT_JOINABLE`,
+`ROOM_TIME_EXPIRED`, `VALIDATION_ERROR`, `RATE_LIMITED` (5 per 5 seconds).
+
+### `chat:history`
+
+Payload: `{ limit?: number, before?: string }` (`limit` 1..100, default 50).
+
+Returns cursor-paginated chat history ordered oldest-to-newest within the slice.
+
+Success ack data: `{ items, limit, hasMore, nextCursor }`
+
+Errors: `NOT_IN_ROOM`, `NOT_A_PARTICIPANT`, `INVALID_CURSOR`,
+`VALIDATION_ERROR`, `RATE_LIMITED` (10 per 10 seconds).
 
 ### `game:start`
 
@@ -310,12 +392,76 @@ everyone scored 0, `winners` is empty.
 
 ### `room:closed`
 
-Broadcast when the host cancels the room, the host grace period expires with no
+Broadcast when the host cancels/stops the room, the host grace period expires with no
 players left in the lobby, or the stale-lobby sweeper cancels an abandoned
 lobby. Sockets are removed from the channel but stay connected.
 
 ```jsonc
 { "code": "K7M2QX", "reason": "cancelled" } // "cancelled" | "host_left" | "expired"
+```
+
+### `room:time_expired`
+
+Broadcast when a persistent room reaches `roomExpiresAt`. Active game timers are
+stopped, but sockets remain in the channel and the room is kept so the host can
+extend its time limit.
+
+```jsonc
+{
+  "code": "K7M2QX",
+  "roomExpiresAt": "...",
+  "expiredAt": "...",
+  "previousStatus": "active",
+  "canExtend": true,
+  "serverNow": "...",
+}
+```
+
+### `room:extended`
+
+Broadcast when the host increases or sets the room's time limit (including when
+restoring an expired room).
+
+```jsonc
+{
+  "code": "K7M2QX",
+  "roomExpiresAt": "...",
+  "addedMinutes": 20,
+  "status": "lobby",
+  "previousStatus": "active",
+  "restoredFromExpiry": true,
+  "serverNow": "...",
+}
+```
+
+### `room:reopened`
+
+Broadcast when the host reopens a finished persistent room for another round.
+
+```jsonc
+{
+  "code": "K7M2QX",
+  "status": "lobby",
+  "quizId": "665f...",
+  "quizTitle": "Round Two Quiz",
+  "serverNow": "...",
+}
+```
+
+### `chat:message`
+
+Broadcast to everyone in the room when a message is sent via `chat:send`.
+
+```jsonc
+{
+  "id": "665e...",
+  "code": "K7M2QX",
+  "senderId": "665a...",
+  "username": "alice",
+  "isHost": false,
+  "text": "Good luck everyone!",
+  "createdAt": "...",
+}
 ```
 
 ## Game flow
@@ -365,37 +511,48 @@ early close, and boot recovery can race without emitting `question:end` twice.
 
 ## Event error codes
 
-| Code                   | Meaning                                                         |
-| ---------------------- | --------------------------------------------------------------- |
-| `VALIDATION_ERROR`     | Payload failed schema validation; `details` lists fields        |
-| `RATE_LIMITED`         | Per-connection event throttle exceeded                          |
-| `NOT_IN_ROOM`          | Emit `room:join` first                                          |
-| `NOT_HOST`             | Host-only event                                                 |
-| `NOT_A_PARTICIPANT`    | Caller is not a player in this room                             |
-| `ROOM_NOT_FOUND`       | Unknown room code                                               |
-| `ROOM_NOT_JOINABLE`    | Room is not accepting joins (not in lobby, finished, cancelled) |
-| `ROOM_FULL`            | `maxPlayers` reached                                            |
-| `INVITE_EXPIRED`       | Supplied invite token has expired                               |
-| `INVITE_INVALID`       | Supplied invite token does not match                            |
-| `ROOM_NOT_STARTABLE`   | `game:start` outside the lobby                                  |
-| `NOT_ENOUGH_PLAYERS`   | `game:start` with no players                                    |
-| `QUIZ_UNAVAILABLE`     | The room's quiz was deleted                                     |
-| `GAME_NOT_ACTIVE`      | `answer:submit` when the game is not active                     |
-| `QUESTION_CLOSED`      | The current question is already closed                          |
-| `QUESTION_MISMATCH`    | `questionId` is not the current question                        |
-| `INVALID_ANSWER`       | `selectedIndex` is out of range for the current question        |
-| `ANSWER_TOO_LATE`      | Past `endsAt` plus the 300 ms grace                             |
-| `ALREADY_ANSWERED`     | This player already answered this question                      |
-| `SERVER_SHUTTING_DOWN` | The server is draining for shutdown; reconnect and retry        |
-| `INTERNAL_ERROR`       | Unexpected server error; details are logged, not returned       |
+| Code                   | Meaning                                                          |
+| ---------------------- | ---------------------------------------------------------------- |
+| `VALIDATION_ERROR`     | Payload failed schema validation; `details` lists fields         |
+| `RATE_LIMITED`         | Per-connection event throttle exceeded                           |
+| `NOT_IN_ROOM`          | Emit `room:join` first                                           |
+| `NOT_HOST`             | Host-only event                                                  |
+| `NOT_A_PARTICIPANT`    | Caller is not a player in this room                              |
+| `ROOM_NOT_FOUND`       | Unknown room code                                                |
+| `ROOM_NOT_JOINABLE`    | Room is not accepting joins (not in lobby, finished, cancelled)  |
+| `ROOM_TIME_EXPIRED`    | Persistent room reached its time limit until the host extends it |
+| `ROOM_NOT_EXTENDABLE`  | Room is cancelled or a non-persistent finished room              |
+| `ROOM_NOT_REOPENABLE`  | Only finished persistent rooms can be reopened                   |
+| `ROOM_CONFLICT`        | Room state changed concurrently; retry                           |
+| `INVALID_CURSOR`       | Chat pagination cursor was not found in this room                |
+| `ROOM_FULL`            | `maxPlayers` reached                                             |
+| `INVITE_EXPIRED`       | Supplied invite token has expired                                |
+| `INVITE_INVALID`       | Supplied invite token does not match                             |
+| `ROOM_NOT_STARTABLE`   | `game:start` outside the lobby                                   |
+| `NOT_ENOUGH_PLAYERS`   | `game:start` with no players                                     |
+| `QUIZ_UNAVAILABLE`     | The room's quiz was deleted                                      |
+| `GAME_NOT_ACTIVE`      | `answer:submit` when the game is not active                      |
+| `QUESTION_CLOSED`      | The current question is already closed                           |
+| `QUESTION_MISMATCH`    | `questionId` is not the current question                         |
+| `INVALID_ANSWER`       | `selectedIndex` is out of range for the current question         |
+| `ANSWER_TOO_LATE`      | Past `endsAt` plus the 300 ms grace                              |
+| `ALREADY_ANSWERED`     | This player already answered this question                       |
+| `SERVER_SHUTTING_DOWN` | The server is draining for shutdown; reconnect and retry         |
+| `INTERNAL_ERROR`       | Unexpected server error; details are logged, not returned        |
 
 ## Throttles
 
 Per socket, sliding window:
 
-| Event           | Limit            |
-| --------------- | ---------------- |
-| `room:join`     | 5 per 10 seconds |
-| `room:leave`    | 5 per 10 seconds |
-| `game:start`    | 3 per 10 seconds |
-| `answer:submit` | 10 per 5 seconds |
+| Event           | Limit             |
+| --------------- | ----------------- |
+| `room:join`     | 5 per 10 seconds  |
+| `room:leave`    | 5 per 10 seconds  |
+| `host:play`     | 5 per 10 seconds  |
+| `room:extend`   | 5 per 10 seconds  |
+| `room:reopen`   | 3 per 10 seconds  |
+| `room:stop`     | 3 per 10 seconds  |
+| `chat:send`     | 5 per 5 seconds   |
+| `chat:history`  | 10 per 10 seconds |
+| `game:start`    | 3 per 10 seconds  |
+| `answer:submit` | 10 per 5 seconds  |

@@ -4,8 +4,10 @@ import { Answer } from '../models/answer.js';
 import { ApiError } from '../utils/ApiError.js';
 import { calculatePoints } from '../game/scoring.js';
 import { getEngine } from '../game/registry.js';
+import { expireRoomIfNeeded } from '../game/roomExpiry.js';
 import { ANSWER_GRACE_MS, ROOM_RETENTION_MS } from '../game/constants.js';
 import { emitToRoom } from '../sockets/emitter.js';
+import { joinError } from './roomService.js';
 import { recoverPendingStats } from './statsService.js';
 import { logger } from '../utils/logger.js';
 
@@ -20,6 +22,9 @@ export async function startGame(roomId, user) {
 
   if (room.host.toString() !== String(user.id)) {
     throw ApiError.forbidden('NOT_HOST', 'Only the host can start the game');
+  }
+  if (await expireRoomIfNeeded(room)) {
+    throw joinError('ROOM_TIME_EXPIRED');
   }
   if (room.status !== 'lobby') {
     throw ApiError.conflict('ROOM_NOT_STARTABLE', 'This room is not in the lobby');
@@ -50,6 +55,12 @@ export async function startGame(roomId, user) {
     ) +
     60 * 1000;
 
+  const expiresAt = room.persistent
+    ? room.roomExpiresAt
+      ? new Date(new Date(room.roomExpiresAt).getTime() + ROOM_RETENTION_MS)
+      : null
+    : new Date(now.getTime() + gameDurationMs + ROOM_RETENTION_MS);
+
   const updated = await Room.findOneAndUpdate(
     { _id: room._id, status: 'lobby' },
     {
@@ -59,7 +70,7 @@ export async function startGame(roomId, user) {
         finishedAt: null,
         questions,
         currentQuestion: { index: -1, closed: true },
-        expiresAt: new Date(now.getTime() + gameDurationMs + ROOM_RETENTION_MS),
+        expiresAt,
       },
     },
     { new: true },
@@ -96,6 +107,10 @@ export async function startGame(roomId, user) {
 export async function submitAnswer(roomId, user, { questionId, selectedIndex }) {
   const room = await Room.findById(roomId).select('+questions');
   if (!room) throw ApiError.notFound('ROOM_NOT_FOUND', 'Room not found');
+
+  if (await expireRoomIfNeeded(room)) {
+    throw joinError('ROOM_TIME_EXPIRED');
+  }
 
   if (room.status !== 'active') {
     throw ApiError.conflict('GAME_NOT_ACTIVE', 'The game is not active');

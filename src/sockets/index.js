@@ -3,6 +3,7 @@ import { setIO } from './emitter.js';
 import { socketAuth } from './auth.js';
 import { registerRoomHandlers } from './roomHandlers.js';
 import { registerGameHandlers } from './gameHandlers.js';
+import { registerChatHandlers } from './chatHandlers.js';
 
 export function initSockets(io) {
   setIO(io);
@@ -15,6 +16,7 @@ export function initSockets(io) {
 
     registerRoomHandlers(socket);
     registerGameHandlers(socket);
+    registerChatHandlers(socket);
   });
 
   return io;

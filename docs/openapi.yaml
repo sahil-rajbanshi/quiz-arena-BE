@@ -495,6 +495,20 @@ paths:
                 inviteTtlMin: { type: integer, minimum: 5, maximum: 1440, default: 30 }
                 maxPlayers: { type: integer, minimum: 1, maximum: 100, default: 20 }
                 interludeSec: { type: integer, minimum: 0, maximum: 60, default: 5 }
+                hostPlays:
+                  type: boolean
+                  default: false
+                  description: When true, adds the host to `players` so they can answer questions too.
+                persistent:
+                  type: boolean
+                  default: false
+                  description: Keep the room usable until the host stops/deletes it or `roomExpiresAt` is reached.
+                roomTimeLimitMin:
+                  type: integer
+                  minimum: 1
+                  maximum: 10080
+                  nullable: true
+                  description: Optional room lifetime in minutes (`null` for no time limit). Providing this enables persistent mode.
       responses:
         '201':
           description: Room created. The invite link contains the only copy of the raw token.
@@ -651,6 +665,146 @@ paths:
                   error:
                     { code: ROOM_NOT_JOINABLE, message: Invites can only be renewed in the lobby },
                 }
+
+  /api/v1/rooms/{code}/extend:
+    post:
+      tags: [Rooms]
+      summary: Extend or set a room's time limit (host only)
+      description: |
+        Adds `addMinutes` to `roomExpiresAt` (or from `now` if the room already
+        expired or had no limit). Works even after the room reaches `expired`
+        status, restoring it so players can continue using the room.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [addMinutes]
+              properties:
+                addMinutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        '200':
+          description: Room time limit updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: { type: object }
+                  extended: { $ref: '#/components/schemas/RoomExtended' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room cannot be extended (`ROOM_NOT_EXTENDABLE`, `ROOM_CONFLICT`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/reopen:
+    post:
+      tags: [Rooms]
+      summary: Reopen a finished persistent room for another round (host only)
+      description: |
+        Resets a finished persistent room back to `lobby` (optionally with a new
+        `quizId`), resets player scores, clears previous round answers, and keeps
+        connected players and chat history intact.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                quizId: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+      responses:
+        '200':
+          description: Room reopened
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: { type: object }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host or cannot host the requested private quiz
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room or quiz not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room is not reopenable (`ROOM_NOT_REOPENABLE`, `ROOM_TIME_EXPIRED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/messages:
+    get:
+      tags: [Rooms]
+      summary: Get room chat history
+      description: |
+        Cursor-paginated chat history for the host or players in the room. Items
+        are ordered oldest-to-newest within each returned slice.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: before
+          in: query
+          description: Message id cursor to fetch older messages before.
+          schema: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+      responses:
+        '200':
+          description: Chat messages page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ChatMessage' }
+                  limit: { type: integer }
+                  hasMore: { type: boolean }
+                  nextCursor: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not in this room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/rooms/{code}/results:
     get:
@@ -866,11 +1020,12 @@ components:
         `AUTH_USER_NOT_FOUND`, `INVALID_CREDENTIALS`, `EMAIL_TAKEN`,
         `USERNAME_TAKEN`, `REFRESH_INVALID`, `REFRESH_EXPIRED`, `REFRESH_REUSED`,
         `USER_NOT_FOUND`, `QUIZ_NOT_FOUND`, `QUIZ_FORBIDDEN`, `QUIZ_IN_USE`,
-        `ROOM_NOT_FOUND`, `ROOM_NOT_JOINABLE`, `ROOM_FULL`, `ROOM_NOT_CANCELLABLE`,
-        `ROOM_CODE_UNAVAILABLE`, `INVITE_EXPIRED`, `INVITE_INVALID`,
-        `INVITE_NOT_FOUND`, `NOT_HOST`, `NOT_A_PARTICIPANT`, `GAME_NOT_FINISHED`,
-        `AUTH_RATE_LIMITED`, `ROOM_RATE_LIMITED`, `ROOM_LOOKUP_RATE_LIMITED`,
-        `RATE_LIMITED`.
+        `ROOM_NOT_FOUND`, `ROOM_NOT_JOINABLE`, `ROOM_TIME_EXPIRED`, `ROOM_FULL`,
+        `ROOM_NOT_CANCELLABLE`, `ROOM_NOT_EXTENDABLE`, `ROOM_NOT_REOPENABLE`,
+        `ROOM_CONFLICT`, `ROOM_CODE_UNAVAILABLE`, `INVITE_EXPIRED`, `INVITE_INVALID`,
+        `INVITE_NOT_FOUND`, `INVALID_CURSOR`, `NOT_HOST`, `NOT_A_PARTICIPANT`,
+        `GAME_NOT_FINISHED`, `AUTH_RATE_LIMITED`, `ROOM_RATE_LIMITED`,
+        `ROOM_LOOKUP_RATE_LIMITED`, `RATE_LIMITED`.
 
     TokenPair:
       type: object
@@ -1002,6 +1157,8 @@ components:
         maxPlayers: { type: integer }
         interludeSec: { type: integer }
         inviteTtlMin: { type: integer }
+        hostPlays: { type: boolean }
+        roomTimeLimitMin: { type: integer, nullable: true }
 
     RoomCreated:
       type: object
@@ -1011,7 +1168,31 @@ components:
         quizId: { type: string }
         quizTitle: { type: string }
         hostId: { type: string }
+        persistent: { type: boolean }
+        roomExpiresAt: { type: string, format: date-time, nullable: true }
         settings: { $ref: '#/components/schemas/RoomSettings' }
+
+    RoomExtended:
+      type: object
+      properties:
+        code: { type: string }
+        roomExpiresAt: { type: string, format: date-time }
+        addedMinutes: { type: integer }
+        status: { type: string, enum: [lobby, active, finished] }
+        previousStatus: { type: string, enum: [lobby, active, finished] }
+        restoredFromExpiry: { type: boolean }
+        serverNow: { type: string, format: date-time }
+
+    ChatMessage:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        senderId: { type: string }
+        username: { type: string }
+        isHost: { type: boolean }
+        text: { type: string }
+        createdAt: { type: string, format: date-time }
 
     Invite:
       type: object
@@ -1027,13 +1208,13 @@ components:
         expiresAt: { type: string, format: date-time }
         expired: { type: boolean }
         joinable: { type: boolean }
-        status: { type: string, enum: [lobby, active, finished, cancelled] }
+        status: { type: string, enum: [lobby, active, finished, cancelled, expired] }
 
     RoomPreview:
       type: object
       properties:
         code: { type: string }
-        status: { type: string, enum: [lobby, active, finished, cancelled] }
+        status: { type: string, enum: [lobby, active, finished, cancelled, expired] }
         quiz:
           type: object
           properties:
@@ -1052,6 +1233,9 @@ components:
             max: { type: integer }
         joinable: { type: boolean }
         inviteStatus: { type: string, enum: [none, valid, expired, invalid] }
+        persistent: { type: boolean }
+        roomExpiresAt: { type: string, format: date-time, nullable: true }
+        timeExpired: { type: boolean }
         createdAt: { type: string, format: date-time }
 
     LeaderboardEntry:
