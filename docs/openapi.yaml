@@ -1,0 +1,1322 @@
+openapi: 3.0.3
+info:
+  title: Quiz Arena API
+  version: 1.0.0
+  description: |
+    REST API for Quiz Arena, a multiplayer quiz backend.
+
+    Realtime gameplay runs over Socket.io; see `docs/socket-events.md` for the
+    event reference. All REST endpoints are versioned under `/api/v1`.
+
+    ## Authentication
+    Send the access token as `Authorization: Bearer <accessToken>`.
+    Access tokens live for 15 minutes by default. Use `POST /auth/refresh` to
+    rotate the refresh token and get a fresh access token.
+
+    ## Errors
+    Every error uses the same shape:
+
+    ```json
+    { "error": { "code": "VALIDATION_ERROR", "message": "Invalid request", "details": [{ "path": "email", "message": "Must be a valid email" }] } }
+    ```
+
+    `details` is only present for validation errors. See the `ErrorCode` schema
+    for the full list of codes.
+servers:
+  - url: http://localhost:3000
+    description: Local development
+tags:
+  - name: Health
+  - name: Auth
+  - name: Users
+  - name: Quizzes
+  - name: Rooms
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness and database status
+      responses:
+        '200':
+          description: Service and database are healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, db, uptime]
+                properties:
+                  status: { type: string, enum: [ok] }
+                  db: { type: string, enum: [connected] }
+                  uptime: { type: integer, description: Process uptime in seconds }
+        '503':
+          description: Database is not connected
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [degraded] }
+                  db: { type: string }
+                  uptime: { type: integer }
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account and start a session
+      description: Rate limited per IP (15 minute window). Email uniqueness is case-insensitive.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, email, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 24, pattern: '^[A-Za-z0-9_]+$' }
+                email: { type: string, format: email, maxLength: 254 }
+                password: { type: string, minLength: 8, maxLength: 128 }
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409':
+          description: Email or username already taken
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                email:
+                  value: { error: { code: EMAIL_TAKEN, message: This email is already registered } }
+                username:
+                  value:
+                    { error: { code: USERNAME_TAKEN, message: This username is already taken } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in with email and password
+      description: Wrong email and wrong password return the same 401 body. Rate limited per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: INVALID_CREDENTIALS, message: Invalid email or password } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate a refresh token
+      description: |
+        The presented refresh token is revoked and replaced. Presenting a token
+        that was already rotated revokes every live session for that user and
+        returns `REFRESH_REUSED`. Rate limited per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string, minLength: 20, maxLength: 500 }
+      responses:
+        '200':
+          description: Tokens rotated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenPair' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401':
+          description: Invalid, expired, or reused refresh token (`REFRESH_INVALID`, `REFRESH_EXPIRED`, `REFRESH_REUSED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke a refresh token
+      description: Idempotent. Always returns 204, even for an unknown token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string, minLength: 20, maxLength: 500 }
+      responses:
+        '204': { description: Session deleted }
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/users/me:
+    get:
+      tags: [Users]
+      summary: Get the current user
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current user, including email
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/PrivateUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [Users]
+      summary: Update the current user's profile
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                username: { type: string, minLength: 3, maxLength: 24, pattern: '^[A-Za-z0-9_]+$' }
+                avatarUrl: { type: string, format: uri, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/PrivateUser' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Username already taken
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: USERNAME_TAKEN, message: This username is already taken } }
+
+  /api/v1/users/me/games:
+    get:
+      tags: [Users]
+      summary: List finished games the caller played in
+      description: Newest first. Rank is computed from the stored score snapshot.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated game history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/GameHistoryItem' }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  hasMore: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/users/{id}:
+    get:
+      tags: [Users]
+      summary: Get a public profile
+      description: Never includes the email address.
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: Public profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/PublicUser' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/quizzes:
+    get:
+      tags: [Quizzes]
+      summary: List public quizzes
+      description: |
+        Public quizzes only, newest first. `search` uses the MongoDB text index
+        over title and tags. Responses never contain `correctIndex`.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: search
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 100 }
+        - name: category
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 50 }
+      responses:
+        '200':
+          description: Paginated quiz summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/QuizSummary' }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Quizzes]
+      summary: Create a quiz
+      description: The owner is always taken from the access token.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuizInput' }
+      responses:
+        '201':
+          description: Created quiz (includes `correctIndex` for the owner)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quiz: { $ref: '#/components/schemas/OwnerQuiz' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/quizzes/mine:
+    get:
+      tags: [Quizzes]
+      summary: List the caller's quizzes
+      description: Includes private quizzes and `correctIndex` on every question.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated owner quizzes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/OwnerQuiz' }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  hasMore: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/quizzes/{id}:
+    get:
+      tags: [Quizzes]
+      summary: Get one quiz
+      description: |
+        Public quizzes are readable by anyone. Private quizzes return 404 to
+        non-owners. `correctIndex` is only present when the caller is the owner
+        (send an optional Bearer token).
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/QuizId'
+      responses:
+        '200':
+          description: The quiz
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quiz:
+                    oneOf:
+                      - $ref: '#/components/schemas/OwnerQuiz'
+                      - $ref: '#/components/schemas/PublicQuiz'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: Quiz not found (also used for private quizzes)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: QUIZ_NOT_FOUND, message: Quiz not found } }
+    patch:
+      tags: [Quizzes]
+      summary: Update a quiz (owner only)
+      description: Replaces `questions` when provided. Rooms in progress keep their snapshot.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/QuizId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                title: { type: string, minLength: 1, maxLength: 100 }
+                description: { type: string, maxLength: 500, nullable: true }
+                category: { type: string, maxLength: 50, nullable: true }
+                tags:
+                  {
+                    type: array,
+                    maxItems: 10,
+                    items: { type: string, minLength: 1, maxLength: 30 },
+                  }
+                visibility: { type: string, enum: [public, private] }
+                questions:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items: { $ref: '#/components/schemas/QuestionInput' }
+      responses:
+        '200':
+          description: Updated quiz
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quiz: { $ref: '#/components/schemas/OwnerQuiz' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the owner of a public quiz
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: QUIZ_FORBIDDEN, message: Only the quiz owner can do that } }
+        '404':
+          description: Quiz not found (also used for another user's private quiz)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      tags: [Quizzes]
+      summary: Delete a quiz (owner only)
+      description: Blocked with 409 while any lobby or active room references the quiz.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/QuizId'
+      responses:
+        '204': { description: Quiz deleted }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the owner of a public quiz
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Quiz not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Quiz is in use by a lobby or active room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                value:
+                  error:
+                    code: QUIZ_IN_USE
+                    message: This quiz is used by a room that is in the lobby or in progress
+
+  /api/v1/rooms:
+    post:
+      tags: [Rooms]
+      summary: Create a lobby room for a quiz
+      description: |
+        The quiz must be public or owned by the caller. Rate limited per user
+        (1 minute window). `maxPlayers` and `interludeSec` are optional lobby
+        settings with defaults 20 and 5.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [quizId]
+              properties:
+                quizId: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+                inviteTtlMin: { type: integer, minimum: 5, maximum: 1440, default: 30 }
+                maxPlayers: { type: integer, minimum: 1, maximum: 100, default: 20 }
+                interludeSec: { type: integer, minimum: 0, maximum: 60, default: 5 }
+                hostPlays:
+                  type: boolean
+                  default: false
+                  description: When true, adds the host to `players` so they can answer questions too.
+                persistent:
+                  type: boolean
+                  default: false
+                  description: Keep the room usable until the host stops/deletes it or `roomExpiresAt` is reached.
+                roomTimeLimitMin:
+                  type: integer
+                  minimum: 1
+                  maximum: 10080
+                  nullable: true
+                  description: Optional room lifetime in minutes (`null` for no time limit). Providing this enables persistent mode.
+      responses:
+        '201':
+          description: Room created. The invite link contains the only copy of the raw token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [room, invite]
+                properties:
+                  room: { $ref: '#/components/schemas/RoomCreated' }
+                  invite: { $ref: '#/components/schemas/Invite' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Private quiz owned by someone else
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                { error: { code: QUIZ_FORBIDDEN, message: You cannot host a room for this quiz } }
+        '404':
+          description: Quiz not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/rooms/{code}:
+    get:
+      tags: [Rooms]
+      summary: Lobby preview
+      description: |
+        Public preview of a room. Never returns the invite token, questions, or
+        `correctIndex`. Pass `t` (the token from the invite link) to learn
+        whether that invite is `valid`, `expired`, or `invalid`; without `t`,
+        `inviteStatus` is `none`. Rate limited per IP to slow code guessing.
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+        - name: t
+          in: query
+          description: Invite token from the link
+          schema: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Room preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: { $ref: '#/components/schemas/RoomPreview' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    delete:
+      tags: [Rooms]
+      summary: Cancel a room (host only)
+      description: |
+        Sets status to `cancelled`, stops the game engine, removes answers, and
+        broadcasts `room:closed` to connected sockets. Finished and already
+        cancelled rooms cannot be cancelled.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '204': { description: Room cancelled }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: NOT_HOST, message: Only the host can cancel the room } }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room is finished or already cancelled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                { error: { code: ROOM_NOT_CANCELLABLE, message: This room cannot be cancelled } }
+
+  /api/v1/rooms/{code}/invite:
+    get:
+      tags: [Rooms]
+      summary: Get the current invite (host only)
+      description: Returns the link and expiry. `joinable` is false when the room is not in the lobby or the invite has expired.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '200':
+          description: Current invite
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite: { $ref: '#/components/schemas/InviteStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: NOT_HOST, message: Only the host can see the invite } }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      tags: [Rooms]
+      summary: Renew the invite (host only, lobby only)
+      description: Generates a new token and expiry. The old token stops validating immediately; the room code is unchanged.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '200':
+          description: New invite
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite: { $ref: '#/components/schemas/Invite' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room is not in the lobby
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                {
+                  error:
+                    { code: ROOM_NOT_JOINABLE, message: Invites can only be renewed in the lobby },
+                }
+
+  /api/v1/rooms/{code}/extend:
+    post:
+      tags: [Rooms]
+      summary: Extend or set a room's time limit (host only)
+      description: |
+        Adds `addMinutes` to `roomExpiresAt` (or from `now` if the room already
+        expired or had no limit). Works even after the room reaches `expired`
+        status, restoring it so players can continue using the room.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [addMinutes]
+              properties:
+                addMinutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        '200':
+          description: Room time limit updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: { type: object }
+                  extended: { $ref: '#/components/schemas/RoomExtended' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room cannot be extended (`ROOM_NOT_EXTENDABLE`, `ROOM_CONFLICT`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/reopen:
+    post:
+      tags: [Rooms]
+      summary: Reopen a finished room for another round (host only)
+      description: |
+        Archives the completed round and resets the room back to `lobby`
+        (optionally with a new `quizId`). Player scores reset while connected
+        players and chat history are kept.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                quizId: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+      responses:
+        '200':
+          description: Room reopened
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: { type: object }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host or cannot host the requested private quiz
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room or quiz not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Room is not reopenable (`ROOM_NOT_REOPENABLE`, `ROOM_TIME_EXPIRED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/messages:
+    get:
+      tags: [Rooms]
+      summary: Get room chat history
+      description: |
+        Cursor-paginated chat history for the host or players in the room. Items
+        are ordered oldest-to-newest within each returned slice.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: before
+          in: query
+          description: Message id cursor to fetch older messages before.
+          schema: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+      responses:
+        '200':
+          description: Chat messages page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ChatMessage' }
+                  limit: { type: integer }
+                  hasMore: { type: boolean }
+                  nextCursor: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not in this room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/results:
+    get:
+      tags: [Rooms]
+      summary: Final results
+      description: Available only after the game has finished, to the host and players.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '200':
+          description: Final leaderboard
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results: { $ref: '#/components/schemas/Results' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller did not take part in this room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                { error: { code: NOT_A_PARTICIPANT, message: You did not take part in this game } }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Game has not finished
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                {
+                  error:
+                    {
+                      code: GAME_NOT_FINISHED,
+                      message: Results are available after the game finishes,
+                    },
+                }
+
+  /api/v1/rooms/{code}/answers/me:
+    get:
+      tags: [Rooms]
+      summary: Review the caller's own answers
+      description: Available only after the game has finished, to players who took part.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '200':
+          description: Per-question review for the caller
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  review: { $ref: '#/components/schemas/AnswerReview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller did not play in this game
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                { error: { code: NOT_A_PARTICIPANT, message: You did not play in this game } }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Game has not finished
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/rooms/{code}/answers:
+    get:
+      tags: [Rooms]
+      summary: Review every answer (host only)
+      description: Available only after the game has finished.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RoomCode'
+      responses:
+        '200':
+          description: Every stored answer grouped by question
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  answers: { $ref: '#/components/schemas/AllAnswers' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: NOT_HOST, message: Only the host can see every answer } }
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Game has not finished
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    UserId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+    QuizId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+    RoomCode:
+      name: code
+      in: path
+      required: true
+      description: Six-character room code (case-insensitive).
+      schema: { type: string, pattern: '^[A-Za-z0-9]{6}$' }
+
+  responses:
+    ValidationError:
+      description: Invalid input. `details` lists the offending fields.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Invalid request
+              details:
+                - path: email
+                  message: Must be a valid email
+    Unauthorized:
+      description: Missing, malformed, expired, or invalid access token (`AUTH_MISSING`, `AUTH_MALFORMED`, `AUTH_EXPIRED`, `AUTH_INVALID`, `AUTH_USER_NOT_FOUND`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: AUTH_MISSING, message: Authentication required } }
+    RateLimited:
+      description: Too many requests. The `Retry-After` header gives the wait in seconds.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            {
+              error:
+                {
+                  code: AUTH_RATE_LIMITED,
+                  message: Too many authentication attempts,
+                  try again later,
+                },
+            }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, description: Stable machine-readable code }
+            message: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  path: { type: string }
+                  message: { type: string }
+
+    ErrorCode:
+      type: string
+      description: |
+        Stable error codes used by the API:
+        `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `NOT_FOUND`,
+        `CORS_FORBIDDEN`, `INVALID_ID`, `CONFLICT`, `INTERNAL_ERROR`,
+        `AUTH_MISSING`, `AUTH_MALFORMED`, `AUTH_EXPIRED`, `AUTH_INVALID`,
+        `AUTH_USER_NOT_FOUND`, `INVALID_CREDENTIALS`, `EMAIL_TAKEN`,
+        `USERNAME_TAKEN`, `REFRESH_INVALID`, `REFRESH_EXPIRED`, `REFRESH_REUSED`,
+        `USER_NOT_FOUND`, `QUIZ_NOT_FOUND`, `QUIZ_FORBIDDEN`, `QUIZ_IN_USE`,
+        `ROOM_NOT_FOUND`, `ROOM_NOT_JOINABLE`, `ROOM_TIME_EXPIRED`, `ROOM_FULL`,
+        `ROOM_NOT_CANCELLABLE`, `ROOM_NOT_EXTENDABLE`, `ROOM_NOT_REOPENABLE`,
+        `ROOM_CONFLICT`, `ROOM_CODE_UNAVAILABLE`, `INVITE_EXPIRED`, `INVITE_INVALID`,
+        `INVITE_NOT_FOUND`, `INVALID_CURSOR`, `NOT_HOST`, `NOT_A_PARTICIPANT`,
+        `GAME_NOT_FINISHED`, `AUTH_RATE_LIMITED`, `ROOM_RATE_LIMITED`,
+        `ROOM_LOOKUP_RATE_LIMITED`, `RATE_LIMITED`.
+
+    TokenPair:
+      type: object
+      required: [accessToken, refreshToken, expiresIn, refreshTokenExpiresAt]
+      properties:
+        accessToken:
+          { type: string, description: JWT for the Authorization header and Socket.io auth }
+        refreshToken: { type: string, description: Opaque single-use refresh token; store securely }
+        expiresIn: { type: integer, description: Access token lifetime in seconds }
+        refreshTokenExpiresAt: { type: string, format: date-time }
+
+    AuthResponse:
+      allOf:
+        - type: object
+          required: [user]
+          properties:
+            user: { $ref: '#/components/schemas/PrivateUser' }
+        - $ref: '#/components/schemas/TokenPair'
+
+    PublicUser:
+      type: object
+      required: [id, username, avatarUrl, stats, createdAt]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        avatarUrl: { type: string, nullable: true }
+        stats: { $ref: '#/components/schemas/UserStats' }
+        createdAt: { type: string, format: date-time }
+
+    PrivateUser:
+      allOf:
+        - $ref: '#/components/schemas/PublicUser'
+        - type: object
+          required: [email]
+          properties:
+            email: { type: string, format: email }
+
+    UserStats:
+      type: object
+      properties:
+        gamesPlayed: { type: integer }
+        gamesWon: { type: integer }
+        totalScore: { type: integer }
+
+    QuestionInput:
+      type: object
+      additionalProperties: false
+      required: [text, options, correctIndex]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 300 }
+        options:
+          type: array
+          minItems: 2
+          maxItems: 4
+          items: { type: string, minLength: 1, maxLength: 200 }
+        correctIndex: { type: integer, minimum: 0, description: Must be less than options.length }
+        timeLimitSec: { type: integer, minimum: 5, maximum: 120, default: 20 }
+        points: { type: integer, minimum: 1, maximum: 100000, default: 1000 }
+
+    QuestionPublic:
+      type: object
+      properties:
+        id: { type: string }
+        text: { type: string }
+        options: { type: array, items: { type: string } }
+        timeLimitSec: { type: integer }
+        points: { type: integer }
+
+    QuestionOwner:
+      allOf:
+        - $ref: '#/components/schemas/QuestionPublic'
+        - type: object
+          properties:
+            correctIndex: { type: integer }
+
+    QuizSummary:
+      type: object
+      properties:
+        id: { type: string }
+        owner: { type: string }
+        ownerUsername: { type: string, nullable: true }
+        title: { type: string }
+        description: { type: string, nullable: true }
+        category: { type: string, nullable: true }
+        tags: { type: array, items: { type: string } }
+        visibility: { type: string, enum: [public, private] }
+        timesPlayed: { type: integer }
+        questionCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PublicQuiz:
+      allOf:
+        - $ref: '#/components/schemas/QuizSummary'
+        - type: object
+          properties:
+            questions:
+              type: array
+              items: { $ref: '#/components/schemas/QuestionPublic' }
+
+    OwnerQuiz:
+      allOf:
+        - $ref: '#/components/schemas/QuizSummary'
+        - type: object
+          properties:
+            questions:
+              type: array
+              items: { $ref: '#/components/schemas/QuestionOwner' }
+
+    QuizInput:
+      type: object
+      additionalProperties: false
+      required: [title, questions]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string, maxLength: 500 }
+        category: { type: string, maxLength: 50 }
+        tags: { type: array, maxItems: 10, items: { type: string, minLength: 1, maxLength: 30 } }
+        visibility: { type: string, enum: [public, private], default: private }
+        questions:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/QuestionInput' }
+
+    RoomSettings:
+      type: object
+      properties:
+        maxPlayers: { type: integer }
+        interludeSec: { type: integer }
+        inviteTtlMin: { type: integer }
+        hostPlays: { type: boolean }
+        roomTimeLimitMin: { type: integer, nullable: true }
+
+    RoomCreated:
+      type: object
+      properties:
+        code: { type: string, example: K7M2QX }
+        status: { type: string, enum: [lobby] }
+        quizId: { type: string }
+        quizTitle: { type: string }
+        hostId: { type: string }
+        persistent: { type: boolean }
+        roomExpiresAt: { type: string, format: date-time, nullable: true }
+        settings: { $ref: '#/components/schemas/RoomSettings' }
+
+    RoomExtended:
+      type: object
+      properties:
+        code: { type: string }
+        roomExpiresAt: { type: string, format: date-time }
+        addedMinutes: { type: integer }
+        status: { type: string, enum: [lobby, active, finished] }
+        previousStatus: { type: string, enum: [lobby, active, finished] }
+        restoredFromExpiry: { type: boolean }
+        serverNow: { type: string, format: date-time }
+
+    ChatMessage:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        senderId: { type: string }
+        username: { type: string }
+        isHost: { type: boolean }
+        text: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    Invite:
+      type: object
+      properties:
+        link: { type: string, format: uri, example: 'https://app.example.com/join/K7M2QX?t=abc' }
+        expiresAt: { type: string, format: date-time }
+        ttlMin: { type: integer }
+
+    InviteStatus:
+      type: object
+      properties:
+        link: { type: string, format: uri }
+        expiresAt: { type: string, format: date-time }
+        expired: { type: boolean }
+        joinable: { type: boolean }
+        status: { type: string, enum: [lobby, active, finished, cancelled, expired] }
+
+    RoomPreview:
+      type: object
+      properties:
+        code: { type: string }
+        status: { type: string, enum: [lobby, active, finished, cancelled, expired] }
+        quiz:
+          type: object
+          properties:
+            id: { type: string }
+            title: { type: string, nullable: true }
+            category: { type: string, nullable: true }
+        host:
+          type: object
+          properties:
+            id: { type: string }
+            username: { type: string, nullable: true }
+        players:
+          type: object
+          properties:
+            count: { type: integer }
+            max: { type: integer }
+        joinable: { type: boolean }
+        inviteStatus: { type: string, enum: [none, valid, expired, invalid] }
+        persistent: { type: boolean }
+        roomExpiresAt: { type: string, format: date-time, nullable: true }
+        timeExpired: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    LeaderboardEntry:
+      type: object
+      properties:
+        rank: { type: integer }
+        userId: { type: string }
+        username: { type: string }
+        score: { type: integer }
+        connected: { type: boolean }
+
+    Results:
+      type: object
+      properties:
+        code: { type: string }
+        quizTitle: { type: string }
+        status: { type: string, enum: [finished] }
+        finishedAt: { type: string, format: date-time }
+        totalQuestions: { type: integer }
+        leaderboard:
+          type: array
+          items: { $ref: '#/components/schemas/LeaderboardEntry' }
+
+    AnswerReview:
+      type: object
+      properties:
+        code: { type: string }
+        quizTitle: { type: string }
+        finishedAt: { type: string, format: date-time }
+        score: { type: integer }
+        rank: { type: integer, nullable: true }
+        questions:
+          type: array
+          items:
+            type: object
+            properties:
+              questionId: { type: string }
+              index: { type: integer }
+              text: { type: string }
+              options: { type: array, items: { type: string } }
+              correctIndex: { type: integer }
+              selectedIndex: { type: integer, nullable: true }
+              isCorrect: { type: boolean }
+              pointsAwarded: { type: integer }
+              responseTimeMs: { type: integer, nullable: true }
+
+    AllAnswers:
+      type: object
+      properties:
+        code: { type: string }
+        quizTitle: { type: string }
+        finishedAt: { type: string, format: date-time }
+        questions:
+          type: array
+          items:
+            type: object
+            properties:
+              questionId: { type: string }
+              index: { type: integer }
+              text: { type: string }
+              options: { type: array, items: { type: string } }
+              correctIndex: { type: integer }
+              answers:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    userId: { type: string }
+                    username: { type: string, nullable: true }
+                    selectedIndex: { type: integer }
+                    isCorrect: { type: boolean }
+                    pointsAwarded: { type: integer }
+                    responseTimeMs: { type: integer }
+
+    GameHistoryItem:
+      type: object
+      properties:
+        code: { type: string }
+        quizTitle: { type: string }
+        score: { type: integer }
+        rank: { type: integer, nullable: true }
+        totalPlayers: { type: integer }
+        finishedAt: { type: string, format: date-time }
+        playedAt: { type: string, format: date-time }
